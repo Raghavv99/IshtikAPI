@@ -1,8 +1,11 @@
 node_modules
 .next
+.open-next
+.wrangler
 dist
 .env
 .env.local
+.dev.vars
 data/
 *.tsbuildinfo
 next-env.d.ts

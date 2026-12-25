@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+const randomUUID = () => crypto.randomUUID();
 
 type Usage = { input_tokens: number; output_tokens: number };
 

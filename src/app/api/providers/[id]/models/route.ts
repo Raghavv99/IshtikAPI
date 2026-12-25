@@ -1,6 +1,6 @@
 import { requireUser } from "@/lib/auth";
 import { decrypt } from "@/lib/crypto";
-import { db } from "@/lib/db";
+import { dbGet } from "@/lib/db";
 import { HttpError, jsonError } from "@/lib/http";
 import { assertSafeProviderDestination, providerBaseUrl } from "@/lib/router";
 
@@ -11,11 +11,13 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
   try {
     const user = await requireUser();
     const { id } = await context.params;
-    const provider = db.prepare("SELECT kind,base_url,encrypted_key FROM providers WHERE id=? AND user_id=?")
-      .get(id, user.id) as Provider | undefined;
+    const provider = await dbGet<Provider>(
+      "SELECT kind,base_url,encrypted_key FROM providers WHERE id=? AND user_id=?",
+      id, user.id,
+    );
     if (!provider) throw new HttpError(404, "Provider not found");
 
-    const key = decrypt(provider.encrypted_key);
+    const key = await decrypt(provider.encrypted_key);
     const base = providerBaseUrl(provider.kind, provider.base_url);
     const models = new Map<string, { id: string; name: string }>();
     let pageToken = "";

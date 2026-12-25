@@ -1,6 +1,5 @@
 import "server-only";
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
 
 export type ProviderKind = "openai" | "anthropic" | "gemini" | "openrouter" | "custom";
 const urls: Record<Exclude<ProviderKind, "custom">, string> = {
@@ -9,6 +8,20 @@ const urls: Record<Exclude<ProviderKind, "custom">, string> = {
   gemini: "https://generativelanguage.googleapis.com/v1beta",
   openrouter: "https://openrouter.ai/api/v1",
 };
+
+function isIP(address: string): 0 | 4 | 6 {
+  const ipv4Parts = address.split(".");
+  if (ipv4Parts.length === 4 && ipv4Parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255 && String(Number(part)) === part)) {
+    return 4;
+  }
+  if (!address.includes(":")) return 0;
+  try {
+    const parsed = new URL(`http://[${address}]/`);
+    return parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]") ? 6 : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export function providerBaseUrl(kind: string, custom: string | null): string {
   const url = kind === "custom" ? custom : urls[kind as Exclude<ProviderKind, "custom">];

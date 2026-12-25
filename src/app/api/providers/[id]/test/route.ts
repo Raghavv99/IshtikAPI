@@ -1,17 +1,20 @@
-import { requireUser } from "@/lib/auth";
+import { assertSameOrigin, requireUser } from "@/lib/auth";
 import { decrypt } from "@/lib/crypto";
-import { db } from "@/lib/db";
+import { dbGet } from "@/lib/db";
 import { HttpError, jsonError } from "@/lib/http";
 import { assertSafeProviderDestination, providerBaseUrl } from "@/lib/router";
 
-export async function POST(_request: Request, context: { params: Promise<{ id: string }> }) {
+export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
+    assertSameOrigin(request);
     const user = await requireUser();
     const { id } = await context.params;
-    const provider = db.prepare("SELECT id,kind,base_url,encrypted_key FROM providers WHERE id=? AND user_id=?").get(id, user.id) as
-      { id: string; kind: string; base_url: string | null; encrypted_key: string } | undefined;
+    const provider = await dbGet<{ id: string; kind: string; base_url: string | null; encrypted_key: string }>(
+      "SELECT id,kind,base_url,encrypted_key FROM providers WHERE id=? AND user_id=?",
+      id, user.id,
+    );
     if (!provider) throw new HttpError(404, "Provider not found");
-    const key = decrypt(provider.encrypted_key);
+    const key = await decrypt(provider.encrypted_key);
     const url = provider.kind === "gemini"
       ? `${providerBaseUrl(provider.kind, provider.base_url)}/models?key=${encodeURIComponent(key)}`
       : `${providerBaseUrl(provider.kind, provider.base_url)}/models`;

@@ -1,10 +1,20 @@
 import "server-only";
-import { randomUUID } from "node:crypto";
-import { db } from "@/lib/db";
+import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { dbAll, dbGet, dbRun } from "@/lib/db";
 import { decrypt, hashToken } from "@/lib/crypto";
+import { getAppUrl } from "@/lib/env";
 import { HttpError } from "@/lib/http";
 import { z } from "zod";
-import { anthropicToGemini, anthropicToOpenAI, anthropicToOpenAIResponse, assertSafeProviderDestination, geminiToAnthropicResponse, openAIToAnthropic, openAIToAnthropicResponse, providerBaseUrl } from "@/lib/router";
+import {
+  anthropicToGemini,
+  anthropicToOpenAI,
+  anthropicToOpenAIResponse,
+  assertSafeProviderDestination,
+  geminiToAnthropicResponse,
+  openAIToAnthropic,
+  openAIToAnthropicResponse,
+  providerBaseUrl,
+} from "@/lib/router";
 import { geminiStreamToAnthropic, openAIStreamToAnthropic } from "@/lib/anthropic-stream";
 
 type ApiKeyRow = { id: string; user_id: string; status: string; rate_limit: number | null; spend_limit: number | null };
@@ -38,6 +48,16 @@ const prices: Record<string, [number, number]> = {
   "gemini-2.5-pro": [1.25, 10], "gemini-2.5-flash": [0.3, 2.5],
 };
 
+function scheduleBackground(promise: Promise<unknown>): void {
+  const safe = promise.catch((error) => console.error("Background usage log failed", error));
+  try {
+    const context = getCloudflareContext();
+    context?.ctx?.waitUntil?.(safe);
+  } catch {
+    // Running outside synchronous Cloudflare context; safe promise still runs.
+  }
+}
+
 function costFor(model: string, usage: Usage): number {
   const rateKey = Object.keys(prices).sort((a, b) => b.length - a.length).find((key) => model.toLowerCase().includes(key));
   if (!rateKey) return 0;
@@ -63,37 +83,64 @@ function getApiKey(request: Request): string {
   return key;
 }
 
-function authenticate(request: Request): ApiKeyRow {
+async function reserveRateLimit(key: ApiKeyRow): Promise<void> {
+  const window = `${new Date().toISOString().slice(0, 16)}:00Z`;
+  const row = await dbGet<{ request_count: number }>(
+    `INSERT INTO rate_windows(api_key_id,window_start,request_count) VALUES(?,?,1)
+     ON CONFLICT(api_key_id,window_start) DO UPDATE SET request_count=request_count+1
+     WHERE request_count < ?
+     RETURNING request_count`,
+    key.id,
+    window,
+    key.rate_limit!,
+  );
+  if (!row) {
+    throw new HttpError(429, "API key rate limit exceeded", "rate_limit_error");
+  }
+  scheduleBackground(dbRun("DELETE FROM rate_windows WHERE window_start < datetime('now','-2 days')"));
+}
+
+async function authenticate(request: Request): Promise<ApiKeyRow> {
   const key = getApiKey(request);
-  const found = db.prepare("SELECT id,user_id,status,rate_limit,spend_limit FROM api_keys WHERE key_hash=?").get(hashToken(key)) as ApiKeyRow | undefined;
+  const found = await dbGet<ApiKeyRow>(
+    "SELECT id,user_id,status,rate_limit,spend_limit FROM api_keys WHERE key_hash=?",
+    await hashToken(key),
+  );
   if (!found || found.status !== "active") throw new HttpError(401, "Invalid or revoked Ishtik API key", "authentication_error");
-  if (found.rate_limit) reserveRateLimit(found);
-  db.prepare("UPDATE api_keys SET last_used_at=CURRENT_TIMESTAMP WHERE id=?").run(found.id);
+  if (found.rate_limit) await reserveRateLimit(found);
+  scheduleBackground(dbRun("UPDATE api_keys SET last_used_at=CURRENT_TIMESTAMP WHERE id=?", found.id));
   return found;
 }
 
-function getRoute(key: ApiKeyRow, requestedModel: string): RouteRow {
-  const mappedRoute = db.prepare(`
-    SELECT a.id,? AS alias,a.target_model,a.fallback_model,a.provider_id,a.fallback_provider_id
-    FROM key_model_aliases km JOIN aliases a ON a.id=km.alias_id
-    WHERE km.api_key_id=? AND km.model_name=? AND a.user_id=? AND a.enabled=1
-  `).get(requestedModel, key.id, requestedModel, key.user_id) as RouteRow | undefined;
-  const route = mappedRoute ?? db.prepare(`
-    SELECT a.id,a.name AS alias,a.target_model,a.fallback_model,a.provider_id,a.fallback_provider_id
-    FROM aliases a WHERE a.user_id=? AND a.name=? AND a.enabled=1
-  `).get(key.user_id, requestedModel) as RouteRow | undefined;
+async function getRoute(key: ApiKeyRow, requestedModel: string): Promise<RouteRow> {
+  const mappedRoute = await dbGet<RouteRow>(
+    `SELECT a.id,? AS alias,a.target_model,a.fallback_model,a.provider_id,a.fallback_provider_id
+     FROM key_model_aliases km JOIN aliases a ON a.id=km.alias_id
+     WHERE km.api_key_id=? AND km.model_name=? AND a.user_id=? AND a.enabled=1`,
+    requestedModel, key.id, requestedModel, key.user_id,
+  );
+  const route = mappedRoute ?? await dbGet<RouteRow>(
+    `SELECT a.id,a.name AS alias,a.target_model,a.fallback_model,a.provider_id,a.fallback_provider_id
+     FROM aliases a WHERE a.user_id=? AND a.name=? AND a.enabled=1`,
+    key.user_id, requestedModel,
+  );
   if (!route) throw new HttpError(404, `No enabled model alias found for "${requestedModel}"`, "model_not_found");
   return route;
 }
 
-function getEnabledFallback(userId: string, id: string | null): ProviderRow | null {
+async function getEnabledProvider(userId: string, id: string | null): Promise<ProviderRow | null> {
   if (!id) return null;
-  return (db.prepare("SELECT id,name,kind,base_url,encrypted_key,enabled FROM providers WHERE id=? AND user_id=? AND enabled=1").get(id, userId) as ProviderRow | undefined) ?? null;
+  return dbGet<ProviderRow>(
+    "SELECT id,name,kind,base_url,encrypted_key,enabled FROM providers WHERE id=? AND user_id=? AND enabled=1",
+    id, userId,
+  );
 }
 
-function getCandidates(userId: string, route: RouteRow): { provider: ProviderRow; model: string }[] {
-  const primary = getEnabledFallback(userId, route.provider_id);
-  const fallback = getEnabledFallback(userId, route.fallback_provider_id);
+async function getCandidates(userId: string, route: RouteRow): Promise<{ provider: ProviderRow; model: string }[]> {
+  const [primary, fallback] = await Promise.all([
+    getEnabledProvider(userId, route.provider_id),
+    getEnabledProvider(userId, route.fallback_provider_id),
+  ]);
   if (!primary && !fallback) throw new HttpError(503, "No enabled provider is available for this alias");
   const candidates: { provider: ProviderRow; model: string }[] = [];
   if (primary) candidates.push({ provider: primary, model: route.target_model });
@@ -103,47 +150,37 @@ function getCandidates(userId: string, route: RouteRow): { provider: ProviderRow
   return candidates;
 }
 
-function reserveRateLimit(key: ApiKeyRow): void {
-  const window = `${new Date().toISOString().slice(0, 16)}:00Z`;
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const row = db.prepare("SELECT request_count FROM rate_windows WHERE api_key_id=? AND window_start=?").get(key.id, window) as { request_count: number } | undefined;
-    if ((row?.request_count ?? 0) >= key.rate_limit!) {
-      db.exec("ROLLBACK");
-      throw new HttpError(429, "API key rate limit exceeded", "rate_limit_error");
+async function createUsageLog(key: ApiKeyRow, alias: string, target: string, provider: string, projectedCost: number): Promise<string> {
+  const id = crypto.randomUUID();
+  if (key.spend_limit !== null) {
+    await dbRun(
+      "UPDATE usage_logs SET status=504,estimated_cost=0 WHERE api_key_id=? AND status=102 AND created_at<datetime('now','-1 hour')",
+      key.id,
+    );
+    const result = await dbRun(
+      `INSERT INTO usage_logs(id,user_id,api_key_id,alias,target_model,provider,status,input_tokens,output_tokens,estimated_cost,latency_ms)
+       SELECT ?,?,?,?,?,?,102,0,0,?,0
+       WHERE (SELECT COALESCE(SUM(estimated_cost),0) FROM usage_logs WHERE api_key_id=?) + ? <= ?`,
+      id, key.user_id, key.id, alias, target, provider, projectedCost, key.id, projectedCost, key.spend_limit,
+    );
+    if (!result.meta?.changes) {
+      throw new HttpError(429, "Request would exceed the API key spending cap", "rate_limit_error");
     }
-    db.prepare(`INSERT INTO rate_windows(api_key_id,window_start,request_count) VALUES(?,?,1)
-      ON CONFLICT(api_key_id,window_start) DO UPDATE SET request_count=request_count+1`).run(key.id, window);
-    db.prepare("DELETE FROM rate_windows WHERE window_start < datetime('now','-2 days')").run();
-    db.exec("COMMIT");
-  } catch (error) {
-    try { db.exec("ROLLBACK"); } catch { }
-    throw error;
-  }
-}
-
-function createUsageLog(key: ApiKeyRow, alias: string, target: string, provider: string, projectedCost: number): string {
-  const id = randomUUID();
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.prepare("UPDATE usage_logs SET status=504,estimated_cost=0 WHERE api_key_id=? AND status=102 AND created_at<datetime('now','-1 hour')").run(key.id);
-    if (key.spend_limit !== null) {
-      const current = (db.prepare("SELECT COALESCE(SUM(estimated_cost),0) AS spend FROM usage_logs WHERE api_key_id=?").get(key.id) as { spend: number }).spend;
-      if (current + projectedCost > key.spend_limit) throw new HttpError(429, "Request would exceed the API key spending cap", "rate_limit_error");
-    }
-    db.prepare(`INSERT INTO usage_logs(id,user_id,api_key_id,alias,target_model,provider,status,input_tokens,output_tokens,estimated_cost,latency_ms)
-      VALUES(?,?,?,?,?,?,102,0,0,?,0)`).run(id, key.user_id, key.id, alias, target, provider, projectedCost);
-    db.exec("COMMIT");
     return id;
-  } catch (error) {
-    try { db.exec("ROLLBACK"); } catch { }
-    throw error;
   }
+  await dbRun(
+    `INSERT INTO usage_logs(id,user_id,api_key_id,alias,target_model,provider,status,input_tokens,output_tokens,estimated_cost,latency_ms)
+     VALUES(?,?,?,?,?,?,102,0,0,?,0)`,
+    id, key.user_id, key.id, alias, target, provider, projectedCost,
+  );
+  return id;
 }
 
-function logUsage(id: string, target: string, provider: string, status: number, usage: Usage, latency: number): void {
-  db.prepare(`UPDATE usage_logs SET target_model=?,provider=?,status=?,input_tokens=?,output_tokens=?,estimated_cost=?,latency_ms=? WHERE id=?`)
-    .run(target, provider, status, usage.input_tokens, usage.output_tokens, costFor(target, usage), latency, id);
+function logUsage(id: string, target: string, provider: string, status: number, usage: Usage, latency: number): Promise<unknown> {
+  return dbRun(
+    `UPDATE usage_logs SET target_model=?,provider=?,status=?,input_tokens=?,output_tokens=?,estimated_cost=?,latency_ms=? WHERE id=?`,
+    target, provider, status, usage.input_tokens, usage.output_tokens, costFor(target, usage), latency, id,
+  );
 }
 
 function requestCostEstimate(key: ApiKeyRow, route: RouteRow, body: Record<string, unknown>, protocol: "anthropic" | "openai"): number {
@@ -161,9 +198,9 @@ function requestCostEstimate(key: ApiKeyRow, route: RouteRow, body: Record<strin
   return Math.max(...estimates);
 }
 
-function providerRequest(provider: ProviderRow, target: string, body: Record<string, unknown>, protocol: "anthropic" | "openai"): { url: string; headers: Record<string, string>; body: Record<string, unknown> } {
+async function providerRequest(provider: ProviderRow, target: string, body: Record<string, unknown>, protocol: "anthropic" | "openai"): Promise<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> {
   const base = providerBaseUrl(provider.kind, provider.base_url);
-  const secret = decrypt(provider.encrypted_key);
+  const secret = await decrypt(provider.encrypted_key);
   if (provider.kind === "anthropic") {
     const upstreamBody = protocol === "anthropic" ? { ...body, model: target } : openAIToAnthropic(body, target);
     return { url: `${base}/messages`, headers: { "x-api-key": secret, "anthropic-version": "2023-06-01" }, body: upstreamBody };
@@ -171,13 +208,17 @@ function providerRequest(provider: ProviderRow, target: string, body: Record<str
   if (provider.kind === "gemini") {
     const upstreamBody = protocol === "anthropic" ? anthropicToGemini(body, target) : openAIToGemini(body, target);
     const action = body.stream === true ? "streamGenerateContent?alt=sse" : "generateContent";
-    return { url: `${base}/models/${encodeURIComponent(target)}:${action}${body.stream === true ? "&" : "?"}key=${encodeURIComponent(secret)}`,
-      headers: {}, body: upstreamBody };
+    return {
+      url: `${base}/models/${encodeURIComponent(target)}:${action}${body.stream === true ? "&" : "?"}key=${encodeURIComponent(secret)}`,
+      headers: {},
+      body: upstreamBody,
+    };
   }
+  const appUrl = provider.kind === "openrouter" ? await getAppUrl() : "";
   const upstreamBody = protocol === "anthropic" ? anthropicToOpenAI(body, target) : { ...body, model: target, ...(body.stream === true ? { stream_options: { include_usage: true } } : {}) };
   return {
     url: `${base}/chat/completions`,
-    headers: { Authorization: `Bearer ${secret}`, ...(provider.kind === "openrouter" ? { "HTTP-Referer": process.env.APP_URL ?? "http://localhost:3000", "X-Title": "Ishtik API" } : {}) },
+    headers: { Authorization: `Bearer ${secret}`, ...(provider.kind === "openrouter" ? { "HTTP-Referer": appUrl, "X-Title": "Ishtik API" } : {}) },
     body: upstreamBody,
   };
 }
@@ -286,7 +327,7 @@ function observeStream(body: ReadableStream<Uint8Array>, protocol: "anthropic" |
 }
 
 async function attempt(provider: ProviderRow, target: string, body: Record<string, unknown>, protocol: "anthropic" | "openai", signal: AbortSignal): Promise<Response> {
-  const outgoing = providerRequest(provider, target, body, protocol);
+  const outgoing = await providerRequest(provider, target, body, protocol);
   if (provider.kind === "custom") await assertSafeProviderDestination(outgoing.url);
   const headers: Record<string, string> = { "Content-Type": "application/json", ...outgoing.headers };
   const response = await fetch(outgoing.url, {
@@ -323,14 +364,14 @@ function readUsage(protocol: "anthropic" | "openai", kind: string, result: Recor
 
 export async function handleMessages(request: Request): Promise<Response> {
   const started = Date.now();
-  const apiKey = authenticate(request);
+  const apiKey = await authenticate(request);
   const parsed = anthropicRequestSchema.parse(await readGatewayBody(request));
   const body = parsed as Record<string, unknown>;
   const requestedModel = parsed.model;
-  const route = getRoute(apiKey, requestedModel);
+  const route = await getRoute(apiKey, requestedModel);
   const streaming = body.stream === true;
-  const candidates = getCandidates(apiKey.user_id, route);
-  const logId = createUsageLog(apiKey, requestedModel, candidates[0].model, candidates[0].provider.name, requestCostEstimate(apiKey, route, body, "anthropic"));
+  const candidates = await getCandidates(apiKey.user_id, route);
+  const logId = await createUsageLog(apiKey, requestedModel, candidates[0].model, candidates[0].provider.name, requestCostEstimate(apiKey, route, body, "anthropic"));
   let response: Response | null = null;
   let selected = candidates[0];
   let lastError: unknown;
@@ -342,18 +383,18 @@ export async function handleMessages(request: Request): Promise<Response> {
     } catch (error) {
       lastError = error;
       if (request.signal.aborted) {
-        logUsage(logId, candidate.model, candidate.provider.name, 499, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
+        await logUsage(logId, candidate.model, candidate.provider.name, 499, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
         throw error;
       }
       if (!canFallback(error) || candidate === candidates[candidates.length - 1]) {
         const status = error instanceof HttpError ? error.status : 502;
-        logUsage(logId, candidate.model, candidate.provider.name, status, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
+        await logUsage(logId, candidate.model, candidate.provider.name, status, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
         throw error;
       }
     }
   }
   if (!response) throw lastError ?? new HttpError(502, "No upstream provider could serve this request");
-  const finish = (usage: Usage, status: number) => logUsage(logId, selected.model, selected.provider.name, status, usage, Date.now() - started);
+  const finish = (usage: Usage, status: number) => scheduleBackground(logUsage(logId, selected.model, selected.provider.name, status, usage, Date.now() - started));
   if (streaming) {
     if (selected.provider.kind === "anthropic") {
       const headers = new Headers(response.headers);
@@ -368,58 +409,59 @@ export async function handleMessages(request: Request): Promise<Response> {
   }
   let data: Record<string, unknown>;
   try { data = await response.json() as Record<string, unknown>; }
-  catch { finish({ input_tokens: 0, output_tokens: 0 }, 502); throw new HttpError(502, "The upstream provider returned invalid JSON", "upstream_error"); }
+  catch { await logUsage(logId, selected.model, selected.provider.name, 502, { input_tokens: 0, output_tokens: 0 }, Date.now() - started); throw new HttpError(502, "The upstream provider returned invalid JSON", "upstream_error"); }
   let result: Record<string, unknown>;
   if (selected.provider.kind === "gemini") result = geminiToAnthropicResponse(data, requestedModel);
   else if (selected.provider.kind === "anthropic") result = { ...data, model: requestedModel };
   else result = openAIToAnthropicResponse(data, requestedModel);
   const usage = readUsage("anthropic", selected.provider.kind, data);
-  finish(usage, 200);
+  await logUsage(logId, selected.model, selected.provider.name, 200, usage, Date.now() - started);
   return Response.json(result);
 }
 
 export async function handleModels(request: Request): Promise<Response> {
-  const key = authenticate(request);
-  const aliases = db.prepare(`
-    SELECT name AS id,name AS display_name FROM aliases WHERE user_id=? AND enabled=1
-    UNION ALL
-    SELECT km.model_name AS id,km.model_name AS display_name
-    FROM key_model_aliases km
-    JOIN aliases a ON a.id=km.alias_id AND a.enabled=1
-    WHERE km.api_key_id=? AND km.model_name<>a.name
-      AND NOT EXISTS (SELECT 1 FROM aliases g WHERE g.user_id=? AND g.name=km.model_name AND g.enabled=1)
-    ORDER BY id
-  `).all(key.user_id, key.id, key.user_id);
+  const key = await authenticate(request);
+  const aliases = await dbAll<{ id: string; display_name: string }>(
+    `SELECT name AS id,name AS display_name FROM aliases WHERE user_id=? AND enabled=1
+     UNION ALL
+     SELECT km.model_name AS id,km.model_name AS display_name
+     FROM key_model_aliases km
+     JOIN aliases a ON a.id=km.alias_id AND a.enabled=1
+     WHERE km.api_key_id=? AND km.model_name<>a.name
+       AND NOT EXISTS (SELECT 1 FROM aliases g WHERE g.user_id=? AND g.name=km.model_name AND g.enabled=1)
+     ORDER BY id`,
+    key.user_id, key.id, key.user_id,
+  );
   return Response.json({ object: "list", data: aliases.map((alias) => ({ ...alias, object: "model", created: 0, owned_by: "ishtik" })) });
 }
 
 export async function handleChatCompletions(request: Request): Promise<Response> {
   const started = Date.now();
-  const apiKey = authenticate(request);
+  const apiKey = await authenticate(request);
   const parsed = openAIRequestSchema.parse(await readGatewayBody(request));
   const body = parsed as Record<string, unknown>;
   const requested = parsed.model;
-  const route = getRoute(apiKey, requested);
-  const candidates = getCandidates(apiKey.user_id, route);
-  const logId = createUsageLog(apiKey, requested, candidates[0].model, candidates[0].provider.name, requestCostEstimate(apiKey, route, body, "openai"));
+  const route = await getRoute(apiKey, requested);
+  const candidates = await getCandidates(apiKey.user_id, route);
+  const logId = await createUsageLog(apiKey, requested, candidates[0].model, candidates[0].provider.name, requestCostEstimate(apiKey, route, body, "openai"));
   let response: Response | null = null;
   let selected = candidates[0];
   for (const candidate of candidates) {
     try { response = await attempt(candidate.provider, candidate.model, body, "openai", request.signal); selected = candidate; break; }
     catch (error) {
       if (request.signal.aborted) {
-        logUsage(logId, candidate.model, candidate.provider.name, 499, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
+        await logUsage(logId, candidate.model, candidate.provider.name, 499, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
         throw error;
       }
       if (!canFallback(error) || candidate === candidates[candidates.length - 1]) {
         const status = error instanceof HttpError ? error.status : 502;
-        logUsage(logId, candidate.model, candidate.provider.name, status, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
+        await logUsage(logId, candidate.model, candidate.provider.name, status, { input_tokens: 0, output_tokens: 0 }, Date.now() - started);
         throw error;
       }
     }
   }
   if (!response) throw new HttpError(502, "No upstream provider could serve this request");
-  const finish = (usage: Usage, status: number) => logUsage(logId, selected.model, selected.provider.name, status, usage, Date.now() - started);
+  const finish = (usage: Usage, status: number) => scheduleBackground(logUsage(logId, selected.model, selected.provider.name, status, usage, Date.now() - started));
   if (body.stream === true) {
     if (selected.provider.kind !== "anthropic" && selected.provider.kind !== "gemini") {
       const headers = new Headers(response.headers);
@@ -429,7 +471,6 @@ export async function handleChatCompletions(request: Request): Promise<Response>
       headers.set("Content-Type", "text/event-stream; charset=utf-8");
       return new Response(observeStream(response.body!, "openai", requested, finish), { status: response.status, headers });
     }
-    // Non-OpenAI upstream streams are translated by the matching protocol adapter.
     if (selected.provider.kind === "gemini") {
       return geminiOpenAIStream(response.body!, requested, finish);
     }
@@ -437,21 +478,29 @@ export async function handleChatCompletions(request: Request): Promise<Response>
   }
   let data: Record<string, unknown>;
   try { data = await response.json() as Record<string, unknown>; }
-  catch { finish({ input_tokens: 0, output_tokens: 0 }, 502); throw new HttpError(502, "The upstream provider returned invalid JSON", "upstream_error"); }
+  catch { await logUsage(logId, selected.model, selected.provider.name, 502, { input_tokens: 0, output_tokens: 0 }, Date.now() - started); throw new HttpError(502, "The upstream provider returned invalid JSON", "upstream_error"); }
   const result = selected.provider.kind === "anthropic"
     ? anthropicToOpenAIResponse(data, requested)
     : selected.provider.kind === "gemini"
       ? (() => {
           const a = geminiToAnthropicResponse(data, requested);
           const c = a.content as Record<string, unknown>[];
-          return { id: a.id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model: requested,
-            choices: [{ index: 0, message: { role: "assistant", content: c.filter((x) => x.type === "text").map((x) => x.text).join("") || null,
-              ...(c.some((x) => x.type === "tool_use") ? { tool_calls: c.filter((x) => x.type === "tool_use").map((x) => ({ id: x.id, type: "function", function: { name: x.name, arguments: JSON.stringify(x.input) } })) } : {}) },
-              finish_reason: a.stop_reason === "tool_use" ? "tool_calls" : a.stop_reason === "max_tokens" ? "length" : "stop" }],
-            usage: { prompt_tokens: (a.usage as { input_tokens: number }).input_tokens, completion_tokens: (a.usage as { output_tokens: number }).output_tokens } };
+          return {
+            id: a.id, object: "chat.completion", created: Math.floor(Date.now() / 1000), model: requested,
+            choices: [{
+              index: 0,
+              message: {
+                role: "assistant",
+                content: c.filter((x) => x.type === "text").map((x) => x.text).join("") || null,
+                ...(c.some((x) => x.type === "tool_use") ? { tool_calls: c.filter((x) => x.type === "tool_use").map((x) => ({ id: x.id, type: "function", function: { name: x.name, arguments: JSON.stringify(x.input) } })) } : {}),
+              },
+              finish_reason: a.stop_reason === "tool_use" ? "tool_calls" : a.stop_reason === "max_tokens" ? "length" : "stop",
+            }],
+            usage: { prompt_tokens: (a.usage as { input_tokens: number }).input_tokens, completion_tokens: (a.usage as { output_tokens: number }).output_tokens },
+          };
         })()
       : { ...data, model: requested };
-  finish(readUsage("openai", selected.provider.kind, data), 200);
+  await logUsage(logId, selected.model, selected.provider.name, 200, readUsage("openai", selected.provider.kind, data), Date.now() - started);
   return Response.json(result);
 }
 
@@ -466,7 +515,7 @@ function anthropicOpenAIStream(body: ReadableStream<Uint8Array>, model: string, 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const reader = body.getReader();
-      const id = `chatcmpl-${randomUUID()}`;
+      const id = `chatcmpl-${crypto.randomUUID()}`;
       let buffer = "";
       let input = 0;
       let output = 0;
